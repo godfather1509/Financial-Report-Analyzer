@@ -22,6 +22,7 @@ from app.database import (
 )
 from app.embeddings import EmbeddingUnavailableError
 from app.report_tools import TOOL_DEFINITIONS, execute_tool, infer_latest_column_info
+from app.table_utils import project_clean_statement_text
 SYSTEM_PROMPT = """You are a senior financial analyst.
 Relevant pages from the uploaded PDF report are ALREADY provided in the user message (Markdown tables).
 
@@ -35,6 +36,8 @@ Rules:
 7. If any tool returns an `error`, read the corrected column values in the hint and retry that tool cleanly. Never invent or manually guess a ratio whose tool call failed.
 8. Only pass `ebitda` or `interest_expense` if explicitly labeled `"EBITDA"` or `"Interest expense"` in the report; otherwise omit them.
 9. Cite ONLY the exact `[BEGIN PAGE X]` page number where each figure actually appears as `(Page X)` (do not confuse neighboring pages like Operations vs Balance Sheet vs Cash Flows, and ignore printed page footers).
+
+10. If the Document Scope Note states a Balance Sheet or Statement of Cash Flows is absent from the filing, report only the metrics/ratios explicitly present and write `"Not reported in this filing"` for absent statements—NEVER invent figures.
 
 Formatting rule:
 - Output ONLY the clean structured report—never include meta-commentary about tool errors or retries.
@@ -61,11 +64,11 @@ _BROAD_REPORT_KEYWORDS = (
 # Unlike exact keyword lists, `nomic-embed-text` matches these across any company/format.
 _FULL_REPORT_INTENTS: tuple[tuple[str, bool], ...] = (
     (
-        "Income statement: total net revenues or net sales, cost of sales, gross margin, operating expenses, operating income or income from operations, provision for income taxes, net income, diluted earnings per share",
+        "Income statement: total net revenues or net sales, revenue from operations, cost of sales, gross margin, operating expenses, operating income or income from operations, profit before tax, net income, profit for the period",
         True,
     ),
     (
-        "Balance sheet financial position: cash and cash equivalents, accounts receivable, total current assets, property and equipment, total assets, accounts payable, total current liabilities, long-term debt, total liabilities, retained earnings, total stockholders equity",
+        "Balance sheet financial position: cash and cash equivalents, accounts receivable, total current assets, property and equipment, total assets, accounts payable, total current liabilities, long-term debt, total liabilities, retained earnings, net worth, debt equity ratio, stockholders equity",
         True,
     ),
     (
@@ -73,7 +76,7 @@ _FULL_REPORT_INTENTS: tuple[tuple[str, bool], ...] = (
         True,
     ),
     (
-        "Risk factors, supply chain constraints, competition, legal proceedings, and forward-looking business risks",
+        "Risk factors, supply chain constraints, competition, business environment, outlook, legal proceedings, and forward-looking business risks",
         False,
     ),
 )
@@ -120,7 +123,10 @@ def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
 
     try:
         if _is_broad_report_prompt(prompt):
-            for intent_query, prefers_table in _FULL_REPORT_INTENTS:
+            _, has_cash_flow = _inspect_statement_availability(all_pages)
+            for idx, (intent_query, prefers_table) in enumerate(_FULL_REPORT_INTENTS):
+                if idx == 2 and not has_cash_flow:
+                    continue
                 ranked = semantic_search_pages(
                     document_id,
                     intent_query,
@@ -133,6 +139,17 @@ def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
                         break
                 if len(chosen_by_num) >= MAX_PRELOADED_PAGES:
                     break
+            # If a filing has no Cash Flow Statement (e.g. SEBI quarterly results), grab a financial highlights page if room remains.
+            if not has_cash_flow and len(chosen_by_num) < MAX_PRELOADED_PAGES:
+                for candidate in semantic_search_pages(
+                    document_id,
+                    "Consolidated financial highlights summary EBITDA cash profit net profit",
+                    limit=len(all_pages),
+                    prefers_table=True,
+                ):
+                    if candidate.page_number not in chosen_by_num:
+                        chosen_by_num[candidate.page_number] = candidate
+                        break
         else:
             for match in semantic_search_pages(
                 document_id, prompt, limit=MAX_PRELOADED_PAGES
@@ -163,8 +180,8 @@ def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
 
 
 def _compact_page_text(text: str) -> str:
-    """Clean Markdown table `<br>` artifacts while trimming long boilerplate prose."""
-    cleaned = re.sub(r"<br\s*/?>", " ", text.strip())
+    """Clean tables and project wide multi-period columns to `(Current | YoY Prior)` while trimming prose."""
+    cleaned = project_clean_statement_text(text.strip())
     has_table = "|" in cleaned
 
     if not has_table:
@@ -212,6 +229,46 @@ def _compact_page_text(text: str) -> str:
     if len(compacted) > MAX_CHARS_TABLE_PAGE:
         return compacted[:MAX_CHARS_TABLE_PAGE] + "\n...[truncated]..."
     return compacted
+
+
+def _inspect_statement_availability(all_pages: list[PageRecord]) -> tuple[bool, bool]:
+    """Return `(has_balance_sheet, has_cash_flow)` across the document's Markdown tables."""
+    has_balance_sheet = False
+    has_cash_flow = False
+    for page in all_pages:
+        txt = page.text_content.lower()
+        if "|" not in txt:
+            continue
+        if (
+            ("total assets" in txt or "total current assets" in txt)
+            and ("total liabilities" in txt or "total current liabilities" in txt or "stockholders" in txt or "shareholders" in txt)
+        ):
+            has_balance_sheet = True
+        if (
+            "investing activities" in txt
+            or "net cash from (used in) investing" in txt
+            or "cash flows from investing" in txt
+        ):
+            has_cash_flow = True
+    return has_balance_sheet, has_cash_flow
+
+
+def _detect_report_scope_note(all_pages: list[PageRecord]) -> str:
+    """Detect whether the filing omits a Balance Sheet or Statement of Cash Flows table."""
+    has_balance_sheet, has_cash_flow = _inspect_statement_availability(all_pages)
+
+    missing: list[str] = []
+    if not has_balance_sheet:
+        missing.append("Balance Sheet table")
+    if not has_cash_flow:
+        missing.append("Statement of Cash Flows table")
+    if not missing:
+        return ""
+    return (
+        f"[Document scope note: This filing does NOT contain a full {' or '.join(missing)}. "
+        "Report only the figures/pre-computed ratios explicitly shown in the filing and state "
+        "'Not reported in this filing' for absent statements—NEVER invent numbers.]\n\n"
+    )
 
 
 def _format_preloaded_pages(pages: list[PageRecord]) -> str:
@@ -362,6 +419,7 @@ def process_report_and_prompt(
                 text[:240] + ("..." if len(text) > 240 else "")
             )
 
+    scope_note = _detect_report_scope_note(all_pages)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -369,6 +427,7 @@ def process_report_and_prompt(
             "content": (
                 f"Uploaded financial report: '{file_name}' ({len(all_pages)} total pages).\n"
                 f"User request: {prompt}\n\n"
+                f"{scope_note}"
                 f"Preloaded relevant pages:\n\n{_format_preloaded_pages(preloaded_pages)}"
             ),
         },

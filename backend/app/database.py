@@ -399,17 +399,38 @@ def _keyword_coverage_bonus(query: str, text: str) -> float:
 
 
 def _table_density_bonus(text: str) -> float:
-    """Reward dedicated Markdown statement pages (>=70% table lines) over prose pages."""
+    """Reward primary numeric financial statements while penalizing formula, standalone, and segment tables."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return -0.08
+    lowered = text.lower()
+    if (
+        "formulae for computation" in lowered
+        or "formula for computation" in lowered
+        or "computation of ratios" in lowered
+    ):
+        return -0.25
+
     table_lines = sum(1 for line in lines if "|" in line)
     ratio = table_lines / len(lines)
+    big_nums = len(re.findall(r"\b\d[\d,]*\d\b", text))
+    penalty = 0.0
+    if "standalone" in lowered and "consolidated" not in lowered:
+        penalty -= 0.08
+    if (
+        "segment information" in lowered
+        or "segment revenue" in lowered
+        or "derivatives included in" in lowered
+    ):
+        penalty -= 0.08
+
     if ratio >= 0.70:
-        return 0.14
-    if ratio >= 0.35:
-        return 0.02
-    return -0.08
+        base = 0.14 if big_nums >= 25 else -0.12
+    elif ratio >= 0.35:
+        base = 0.02 if big_nums >= 20 else -0.08
+    else:
+        base = -0.08
+    return base + penalty
 
 
 def semantic_search_pages(

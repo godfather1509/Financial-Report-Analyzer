@@ -17,6 +17,12 @@ from app.financial_tools import (
     calculate_yoy_growth,
 )
 
+from app.table_utils import (
+    clean_cell as _clean_cell,
+    infer_column_pair,
+    split_md_row as _split_md_row,
+)
+
 MAX_READ_PAGES = 5
 
 # Row labels that must NOT be mistaken for Debt, EBITDA, or Interest Expense.
@@ -94,22 +100,6 @@ def read_pages(document_id: str, start_page: int, end_page: int) -> dict[str, An
             for page in pages
         ],
     }
-
-
-def _clean_cell(cell: str) -> str:
-    """Normalize `<br>` tags and redundant spaces inside Markdown table cells."""
-    return re.sub(r"\s+", " ", re.sub(r"<br\s*/?>", " ", cell)).strip()
-
-
-def _split_md_row(line: str) -> list[str]:
-    """Split a Markdown table row while preserving empty leading/trailing cells."""
-    stripped = line.strip()
-    parts = stripped.split("|")
-    if stripped.startswith("|") and parts:
-        parts = parts[1:]
-    if stripped.endswith("|") and parts:
-        parts = parts[:-1]
-    return [_clean_cell(c) for c in parts]
 
 
 def _number_variants(value: float) -> set[str]:
@@ -220,14 +210,6 @@ def _number_exists_in_document(document_id: str, value: float) -> bool:
     return False
 
 
-_MONTH_NUMS = {
-    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
-    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6,
-    "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
-    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
-}
-
-
 def _verify_numbers_exist(
     document_id: str, items: list[tuple[str, float]], context_hint: str
 ) -> str | None:
@@ -239,110 +221,6 @@ def _verify_numbers_exist(
                 f"{context_hint} Never guess or invent numbers."
             )
     return None
-
-
-def _parse_header_date_score(text: str) -> tuple[int, int, int] | None:
-    """Parse `(year, month, day)` from quarterly or date table column headers."""
-    # Quarter header e.g. 'Q3-2026', 'Q1 2025', 'Q3-26'
-    q_match = re.findall(r"\bq([1-4])\s*[-/]?\s*(20\d{2}|\d{2})\b", text, flags=re.IGNORECASE)
-    if q_match:
-        scores = []
-        for q_str, y_str in q_match:
-            year = int(y_str) if len(y_str) == 4 else 2000 + int(y_str)
-            scores.append((year, int(q_str) * 3, 0))
-        return max(scores)
-
-    # Month + day/year e.g. '30-Sep-26', 'June 27, 2026', 'March 31, 2025'
-    m_names = "|".join(_MONTH_NUMS)
-    dmy = re.findall(
-        rf"\b(?:(\d{{1,2}})[-/,\s]+)?({m_names})[a-z]*[-/,\s]+(?:(\d{{1,2}})[,\s]+)?(20\d{{2}}|\d{{2}})\b",
-        text,
-        flags=re.IGNORECASE,
-    )
-    if dmy:
-        scores = []
-        for d1, mon_str, d2, y_str in dmy:
-            year = int(y_str) if len(y_str) == 4 else 2000 + int(y_str)
-            month = _MONTH_NUMS.get(mon_str.lower(), 0)
-            day = int(d1 or d2 or 0)
-            scores.append((year, month, day))
-        return max(scores)
-
-    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", text)]
-    if not years:
-        return None
-    lowered_tokens = re.findall(r"[a-z]+", text.lower())
-    month = max((_MONTH_NUMS.get(tok, 0) for tok in lowered_tokens), default=0)
-    return (max(years), month, 0)
-
-
-def infer_column_pair(page_text: str) -> tuple[int | None, int | None, str | None]:
-    """Identify `(latest_col, yoy_prior_col, prompt_hint)` from a Markdown table header."""
-    header_texts: dict[int, list[str]] = {}
-    table_lines_seen = 0
-    for line in page_text.splitlines():
-        if "|" not in line:
-            continue
-        cells = _split_md_row(line)
-        if len(cells) < 3:
-            continue
-        if all(set(c) <= {"-", ":"} for c in cells if c):
-            table_lines_seen += 1
-            continue
-        has_money = any(
-            re.search(r"[\$€£]|\d{1,3},\d{3}", c) for c in cells[1:]
-        )
-        if has_money or table_lines_seen >= 5:
-            break
-        for idx, cell in enumerate(cells[1:], start=1):
-            if cell:
-                header_texts.setdefault(idx, []).append(cell)
-        table_lines_seen += 1
-
-    if len(header_texts) < 2:
-        return None, None, None
-
-    col_scores: dict[int, tuple[int, int, int]] = {}
-    for idx, parts in header_texts.items():
-        score = _parse_header_date_score(" ".join(parts))
-        if score is not None:
-            col_scores[idx] = score
-
-    if len(col_scores) < 2 or len(set(col_scores.values())) <= 1:
-        return None, None, None
-
-    best_score = max(col_scores.values())
-    latest_cols = sorted(idx for idx, score in col_scores.items() if score == best_score)
-    if len(latest_cols) == 1:
-        best_col = latest_cols[0]
-        label = " ".join(header_texts.get(best_col, []))
-        yoy_col: int | None = None
-        prior_year_cols = [
-            idx for idx, score in col_scores.items() if score[0] == best_score[0] - 1
-        ]
-        if best_score[1] > 0:
-            exact_month = [
-                idx for idx in prior_year_cols if col_scores[idx][1] == best_score[1]
-            ]
-            if len(exact_month) == 1:
-                yoy_col = exact_month[0]
-        if yoy_col is None and len(prior_year_cols) == 1:
-            yoy_col = prior_year_cols[0]
-
-        yoy_note = ""
-        if yoy_col is not None:
-            yoy_label = " ".join(header_texts.get(yoy_col, []))
-            yoy_note = f"; use Column {yoy_col} ({yoy_label}) for YoY prior-year comparison"
-        return best_col, yoy_col, (
-            f"IMPORTANT: Use Column {best_col} ({label}) for all current-period figures"
-            f"{yoy_note}"
-        )
-
-    older_cols = sorted(idx for idx, score in col_scores.items() if score != best_score)
-    return None, None, (
-        f"Latest-year columns ({best_score[0]}): Column(s) {latest_cols}; "
-        f"prior-year Column(s) {older_cols}"
-    )
 
 
 def infer_latest_column_info(page_text: str) -> tuple[int | None, str | None]:
@@ -420,6 +298,18 @@ def _validate_margins_arguments(
     # Catch sub-segment revenue (e.g. 'Automotive sales') when 'Total revenues' exists on the same page.
     if isinstance(revenue, (int, float)):
         rev_variants = _number_variants(float(revenue))
+        total_rev_names = (
+            "total revenues",
+            "total revenue",
+            "total net sales",
+            "revenues",
+            "net sales",
+            "revenue from operations",
+            "value of sales & services(revenue)",
+            "value of sales & services (revenue)",
+            "gross revenue",
+            "total income",
+        )
         for page in get_document_pages(document_id):
             rev_rows: list[str] = []
             total_rev_row: str | None = None
@@ -429,8 +319,8 @@ def _validate_margins_arguments(
                 cells = _split_md_row(line)
                 if len(cells) < 2 or not cells[0]:
                     continue
-                lbl_low = cells[0].lower()
-                if re.sub(r"\s+", " ", lbl_low) in ("total revenues", "total revenue", "total net sales", "revenues", "net sales"):
+                lbl_low = re.sub(r"\s+", " ", cells[0].lower())
+                if lbl_low in total_rev_names:
                     total_rev_row = cells[0]
                 if set(re.findall(r"[\d,]+(?:\.\d+)?", " ".join(cells[1:]))) & rev_variants:
                     rev_rows.append(cells[0])
@@ -438,7 +328,7 @@ def _validate_margins_arguments(
                 total_rev_row
                 and rev_rows
                 and not any(
-                    lbl.lower() in ("total revenues", "total revenue", "total net sales", "revenues", "net sales")
+                    re.sub(r"\s+", " ", lbl.lower()) in total_rev_names
                     for lbl in rev_rows
                 )
             ):
