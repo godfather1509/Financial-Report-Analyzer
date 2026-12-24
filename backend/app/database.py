@@ -105,7 +105,20 @@ def init_db(db_path: Path = DB_PATH) -> None:
             );
             """
         )
-        # Table 3: stores every prompt the user sends and the output we returned.
+        # Table 3: stores semantic embedding vectors for each PDF page (for vector search).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS page_embeddings (
+                document_id TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (document_id, page_number),
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+            """
+        )
+        # Table 4: stores every prompt the user sends and the output we returned.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS prompt_runs (
@@ -168,6 +181,46 @@ def save_document_pages(
             """,
             [(document_id, page_num, text) for page_num, text in pages],
         )
+
+
+def save_page_embeddings(
+    document_id: str,
+    model: str,
+    vectors: list[tuple[int, bytes]],
+    db_path: Path = DB_PATH,
+) -> None:
+    """Store serialized float32 page embeddings in SQLite."""
+    if not vectors:
+        return
+
+    with get_connection(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO page_embeddings (document_id, page_number, model, embedding)
+            VALUES (?, ?, ?, ?);
+            """,
+            [(document_id, page_num, model, blob) for page_num, blob in vectors],
+        )
+
+
+def get_page_embeddings(
+    document_id: str,
+    model: str,
+    db_path: Path = DB_PATH,
+) -> dict[int, bytes]:
+    """Load cached page embedding BLOBs for a document and embedding model."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT page_number, embedding
+            FROM page_embeddings
+            WHERE document_id = ? AND model = ?
+            ORDER BY page_number ASC;
+            """,
+            (document_id, model),
+        ).fetchall()
+
+    return {row["page_number"]: bytes(row["embedding"]) for row in rows}
 
 
 def get_document(
@@ -252,31 +305,165 @@ def get_pages_range(
     ]
 
 
-def search_document_pages(
+def is_toc_page_text(text: str) -> bool:
+    """Detect Table of Contents pages while ignoring repeated page-top nav links."""
+    lowered = text.lower()
+    if lowered.count(".....") >= 2:
+        return True
+    for line in lowered.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (stripped.startswith("#") or len(stripped) <= 60) and stripped.lstrip("# ").startswith(
+            "table of contents"
+        ):
+            return True
+    return False
+
+
+def keyword_search_document_pages(
     document_id: str,
     query: str,
     limit: int = 5,
     db_path: Path = DB_PATH,
 ) -> list[PageRecord]:
-    """Find the pages that best match the words in `query`."""
+    """Fallback keyword search across saved pages (used when embeddings are unavailable)."""
     terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 1]
     pages = get_document_pages(document_id, db_path=db_path)
     if not terms:
         return pages[:limit]
 
-    # Count keyword matches and prefer data/table pages over Table of Contents pages on ties.
     scored: list[tuple[int, PageRecord]] = []
     for page in pages:
         haystack = page.text_content.lower()
         keyword_hits = sum(haystack.count(term) for term in terms)
         if keyword_hits > 0:
             number_tokens = len(re.findall(r"\b\d[\d,\.]*\b", page.text_content))
-            toc_penalty = 15 if "table of contents" in haystack and number_tokens < 25 else 0
+            toc_penalty = 50 if is_toc_page_text(page.text_content) else 0
             score = (keyword_hits * 3) + min(number_tokens, 20) - toc_penalty
             scored.append((score, page))
 
     scored.sort(key=lambda item: (-item[0], item[1].page_number))
     return [page for _, page in scored[:limit]]
+
+
+def ensure_page_embeddings(
+    document_id: str,
+    pages: list[PageRecord] | None = None,
+    db_path: Path = DB_PATH,
+) -> dict[int, bytes]:
+    """Return cached embeddings for all pages, generating and saving any missing ones."""
+    from app.config import OLLAMA_EMBED_MODEL
+    from app.embeddings import embed_documents, encode_vector
+
+    all_pages = pages if pages is not None else get_document_pages(document_id, db_path=db_path)
+    if not all_pages:
+        return {}
+
+    cached = get_page_embeddings(document_id, OLLAMA_EMBED_MODEL, db_path=db_path)
+    missing = [p for p in all_pages if p.page_number not in cached]
+    if missing:
+        vectors = embed_documents([p.text_content for p in missing])
+        to_save = [
+            (p.page_number, encode_vector(vec))
+            for p, vec in zip(missing, vectors)
+        ]
+        save_page_embeddings(document_id, OLLAMA_EMBED_MODEL, to_save, db_path=db_path)
+        for page_num, blob in to_save:
+            cached[page_num] = blob
+    return cached
+
+
+_HYBRID_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
+        "which", "how", "much", "many", "does", "have", "show", "showing", "give",
+        "report", "financial", "company", "statements", "statement", "consolidated",
+        "condensed", "total", "activities", "provided", "used",
+    }
+)
+
+
+def _keyword_coverage_bonus(query: str, text: str) -> float:
+    """Small lexical coverage bonus (0..0.15) to break dense-vector ties accurately."""
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", query.lower())
+        if tok not in _HYBRID_STOPWORDS
+    }
+    if not tokens:
+        return 0.0
+    lowered = text.lower()
+    hits = sum(1 for tok in tokens if tok in lowered)
+    return 0.15 * (hits / len(tokens))
+
+
+def _table_density_bonus(text: str) -> float:
+    """Reward dedicated Markdown statement pages (>=70% table lines) over prose pages."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return -0.08
+    table_lines = sum(1 for line in lines if "|" in line)
+    ratio = table_lines / len(lines)
+    if ratio >= 0.70:
+        return 0.14
+    if ratio >= 0.35:
+        return 0.02
+    return -0.08
+
+
+def semantic_search_pages(
+    document_id: str,
+    query: str,
+    *,
+    limit: int = 5,
+    prefers_table: bool = False,
+    db_path: Path = DB_PATH,
+) -> list[PageRecord]:
+    """Rank PDF pages using hybrid search: Ollama semantic similarity + light keyword/table signals."""
+    from app.embeddings import cosine_similarities, decode_vector, embed_query
+
+    pages = [
+        p
+        for p in get_document_pages(document_id, db_path=db_path)
+        if p.text_content.strip()
+    ]
+    if not pages:
+        return []
+
+    cached = ensure_page_embeddings(document_id, pages=pages, db_path=db_path)
+    query_vec = embed_query(query)
+    page_vecs = [decode_vector(cached[p.page_number]) for p in pages]
+    sims = cosine_similarities(query_vec, page_vecs)
+
+    scored: list[tuple[float, PageRecord]] = []
+    for page, sim in zip(pages, sims):
+        toc_penalty = 0.35 if is_toc_page_text(page.text_content) else 0.0
+        table_bias = _table_density_bonus(page.text_content) if prefers_table else 0.0
+        kw_bonus = _keyword_coverage_bonus(query, page.text_content)
+        scored.append((sim + kw_bonus + table_bias - toc_penalty, page))
+
+    scored.sort(key=lambda item: (-item[0], item[1].page_number))
+    return [page for _, page in scored[:limit]]
+
+
+def search_document_pages(
+    document_id: str,
+    query: str,
+    limit: int = 5,
+    db_path: Path = DB_PATH,
+) -> list[PageRecord]:
+    """Search pages semantically via embeddings, falling back to keywords if Ollama is offline."""
+    from app.embeddings import EmbeddingUnavailableError
+
+    try:
+        return semantic_search_pages(
+            document_id, query, limit=limit, db_path=db_path
+        )
+    except EmbeddingUnavailableError:
+        return keyword_search_document_pages(
+            document_id, query, limit=limit, db_path=db_path
+        )
 
 
 def delete_document(document_id: str, db_path: Path = DB_PATH) -> bool:

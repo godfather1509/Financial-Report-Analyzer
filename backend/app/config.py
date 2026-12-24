@@ -24,10 +24,12 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
-# Local Ollama server settings for running open-source models like qwen2.5:7b.
+# Local Ollama server settings for running open-source models like qwen2.5:7b and nomic-embed-text.
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "600"))
+OLLAMA_EMBED_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_EMBED_TIMEOUT_SECONDS", "60"))
 
 # Maximum number of tool-calling rounds allowed for a single prompt (prevents infinite loops).
 MAX_TOOL_STEPS = int(os.getenv("MAX_TOOL_STEPS", "6"))

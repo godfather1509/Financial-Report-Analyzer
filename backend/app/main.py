@@ -15,6 +15,7 @@ from app.config import ALLOWED_ORIGINS, MAX_PDF_SIZE_BYTES
 from app.database import (
     DocumentRecord,
     delete_document,
+    ensure_page_embeddings,
     get_document,
     get_document_pages,
     init_db,
@@ -23,6 +24,7 @@ from app.database import (
     save_prompt_run,
     utc_now_iso,
 )
+from app.embeddings import EmbeddingUnavailableError
 from app.pdf_extractor import extract_pdf_pages
 from app.processor import (
     AnalysisCancelledError,
@@ -108,7 +110,7 @@ def _validate_pdf_bytes(file_name: str, content_type: str, file_bytes: bytes) ->
 
 
 def _store_pdf_bytes(file_name: str, file_bytes: bytes) -> DocumentRecord:
-    """Extract PDF pages and save both the file and pages to SQLite."""
+    """Extract PDF pages, save to SQLite, and pre-index page embeddings if Ollama is running."""
     pages = extract_pdf_pages(file_bytes)
     document = save_document(
         file_name=file_name,
@@ -116,6 +118,11 @@ def _store_pdf_bytes(file_name: str, file_bytes: bytes) -> DocumentRecord:
         file_data=file_bytes,
     )
     save_document_pages(document.document_id, pages)
+    try:
+        ensure_page_embeddings(document.document_id)
+    except EmbeddingUnavailableError as exc:
+        # Don't fail upload if Ollama isn't running yet; embeddings can be computed at prompt time.
+        print(f"[Embeddings Skipped On Upload] {exc}", flush=True)
     return document
 
 

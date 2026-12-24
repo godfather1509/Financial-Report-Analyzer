@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 # Deterministic financial calculation functions.
 # Keeping math in Python ensures exact numbers instead of letting an AI model guess.
 
@@ -11,7 +13,7 @@ def _safe_divide(numerator: float, denominator: float, label: str) -> float:
     return numerator / denominator
 
 
-def calculate_yoy_growth(current_value: float, previous_value: float) -> dict:
+def calculate_yoy_growth(current_value: float, previous_value: float) -> dict[str, Any]:
     """Calculate absolute change and percentage growth between two periods.
 
     If `previous_value` is 0, percentage growth is undefined (except 0 -> 0), so
@@ -72,24 +74,44 @@ def _compute_single_period_margins(
 def calculate_profit_margins(
     revenue: float,
     gross_profit: float | None = None,
+    cost_of_revenue: float | None = None,
     operating_income: float | None = None,
     net_income: float | None = None,
     previous_revenue: float | None = None,
     previous_gross_profit: float | None = None,
+    previous_cost_of_revenue: float | None = None,
     previous_operating_income: float | None = None,
     previous_net_income: float | None = None,
     period_label: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Calculate revenue YoY growth and Gross, Operating, and Net Profit Margins (%) for one consistent period."""
-    result: dict[str, object] = {}
+    # If `cost_of_revenue` is supplied, compute Gross Profit directly from
+    # `revenue - abs(cost_of_revenue)` (handles parenthesized negative cost rows safely).
+    computed_gp = (
+        revenue - abs(cost_of_revenue) if cost_of_revenue is not None else None
+    )
+    resolved_gp = computed_gp if computed_gp is not None else gross_profit
+
+    computed_prev_gp = (
+        previous_revenue - abs(previous_cost_of_revenue)
+        if previous_revenue is not None and previous_cost_of_revenue is not None
+        else None
+    )
+    resolved_prev_gp = (
+        computed_prev_gp if computed_prev_gp is not None else previous_gross_profit
+    )
+
+    result: dict[str, Any] = {}
     if period_label:
         result["period_label"] = period_label
 
     result["revenue"] = revenue
+    if resolved_gp is not None:
+        result["gross_profit"] = round(resolved_gp, 4)
     result.update(
         _compute_single_period_margins(
             revenue=revenue,
-            gross_profit=gross_profit,
+            gross_profit=resolved_gp,
             operating_income=operating_income,
             net_income=net_income,
         )
@@ -100,15 +122,18 @@ def calculate_profit_margins(
         yoy = calculate_yoy_growth(revenue, previous_revenue)
         result["revenue_yoy_change"] = yoy["absolute_change"]
         result["revenue_yoy_percent"] = yoy["growth_percent"]
-        result.update(
-            _compute_single_period_margins(
-                revenue=previous_revenue,
-                gross_profit=previous_gross_profit,
-                operating_income=previous_operating_income,
-                net_income=previous_net_income,
-                prefix="previous_",
+        if "note" in yoy:
+            result["note"] = yoy["note"]
+        if previous_revenue != 0:
+            result.update(
+                _compute_single_period_margins(
+                    revenue=previous_revenue,
+                    gross_profit=resolved_prev_gp,
+                    operating_income=previous_operating_income,
+                    net_income=previous_net_income,
+                    prefix="previous_",
+                )
             )
-        )
     return result
 
 
@@ -116,7 +141,7 @@ def calculate_liquidity_ratios(
     current_assets: float,
     current_liabilities: float,
     inventory: float = 0.0,
-) -> dict:
+) -> dict[str, float]:
     """Calculate Current Ratio and Quick Ratio to measure short-term financial health."""
     current_ratio = _safe_divide(
         current_assets, current_liabilities, "Current Ratio"
@@ -141,7 +166,7 @@ def calculate_leverage_ratios(
     total_liabilities: float | None = None,
     ebitda: float | None = None,
     interest_expense: float | None = None,
-) -> dict:
+) -> dict[str, float]:
     """Calculate Debt-to-Equity and optional Liabilities-to-Equity, Debt-to-EBITDA, and Interest Coverage.
 
     Pass debt rows as `commercial_paper`, `short_term_debt`, `long_term_debt`, and `other_debt`
@@ -153,12 +178,6 @@ def calculate_leverage_ratios(
         resolved_debt = total_debt
     else:
         resolved_debt = commercial_paper + short_term_debt + long_term_debt + other_debt
-        if resolved_debt == 0 and all(
-            v == 0 for v in (commercial_paper, short_term_debt, long_term_debt, other_debt)
-        ):
-            raise ValueError(
-                "Provide debt values (`commercial_paper`, `short_term_debt`, `long_term_debt`, or `total_debt`)."
-            )
 
     result: dict[str, float] = {
         "total_debt": round(resolved_debt, 4),
@@ -170,14 +189,14 @@ def calculate_leverage_ratios(
         result["liabilities_to_equity"] = round(
             _safe_divide(total_liabilities, total_equity, "Liabilities-to-Equity"), 3
         )
-    if ebitda is not None:
+    if ebitda is not None and ebitda != 0:
         result["debt_to_ebitda"] = round(
             _safe_divide(resolved_debt, ebitda, "Debt-to-EBITDA"), 3
         )
-    if ebitda is not None and interest_expense is not None:
-        result["ebitda_interest_coverage"] = round(
-            _safe_divide(ebitda, interest_expense, "Interest Coverage"), 3
-        )
+        if interest_expense is not None and interest_expense != 0:
+            result["ebitda_interest_coverage"] = round(
+                _safe_divide(ebitda, abs(interest_expense), "Interest Coverage"), 3
+            )
     return result
 
 
@@ -185,7 +204,7 @@ def calculate_return_ratios(
     net_income: float,
     total_equity: float | None = None,
     total_assets: float | None = None,
-) -> dict:
+) -> dict[str, float]:
     """Calculate Return on Equity (ROE %) and Return on Assets (ROA %)."""
     result: dict[str, float] = {}
     if total_equity is not None:
@@ -213,9 +232,9 @@ def analyze_cash_flow(
     financing_cash_flow: float | None = None,
     previous_financing_cash_flow: float | None = None,
     capex: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Analyze operating, investing, financing cash flows and Free Cash Flow."""
-    result: dict[str, object] = {
+    result: dict[str, Any] = {
         "operating_cash_flow": operating_cash_flow,
         "operating_flow_direction": _flow_direction(operating_cash_flow),
     }
@@ -226,6 +245,8 @@ def analyze_cash_flow(
         )
         result["operating_cash_flow_change"] = ocf_yoy["absolute_change"]
         result["operating_cash_flow_yoy_percent"] = ocf_yoy["growth_percent"]
+        if "note" in ocf_yoy:
+            result["note"] = ocf_yoy["note"]
 
     if capex is not None:
         result["free_cash_flow"] = round(operating_cash_flow - abs(capex), 4)

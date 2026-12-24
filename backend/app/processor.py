@@ -13,26 +13,35 @@ from app.config import (
     OLLAMA_MODEL,
     OLLAMA_TIMEOUT_SECONDS,
 )
-from app.database import PageRecord, get_document_pages, search_document_pages
-from app.report_tools import TOOL_DEFINITIONS, execute_tool
-
+from app.database import (
+    PageRecord,
+    get_document_pages,
+    keyword_search_document_pages,
+    search_document_pages,
+    semantic_search_pages,
+)
+from app.embeddings import EmbeddingUnavailableError
+from app.report_tools import TOOL_DEFINITIONS, execute_tool, infer_latest_column_info
 SYSTEM_PROMPT = """You are a senior financial analyst.
 Relevant pages from the uploaded PDF report are ALREADY provided in the user message (Markdown tables).
 
 Rules:
 1. Analyze the provided pages immediately. Only call `search_report` or `read_pages` if a needed figure is missing.
 2. NEVER ask the user to choose sections or clarify what they want.
-3. On your FIRST turn, call the Python calculation tools (`calculate_profit_margins` with `period_label` and `previous_revenue`, `calculate_liquidity_ratios`, `calculate_leverage_ratios`, `calculate_return_ratios`, `analyze_cash_flow`) BEFORE writing the final report. Pass plain numbers only in JSON arguments (never arithmetic expressions).
-4. Keep table periods consistent: pass `revenue`, `previous_revenue`, `gross_profit`, `operating_income`, and `net_income` from the SAME period column (e.g., all Nine Months Ended or all Three Months Ended) and state the period in your output.
-5. Debt rule: pass `commercial_paper`, `short_term_debt`, and `long_term_debt` separately. NEVER pass Total Liabilities or Other current liabilities as debt.
-6. If any tool returns an `error`, read its hint and retry that tool with the corrected values before answering. Never guess a ratio whose tool call failed.
-7. Only pass `ebitda` or `interest_expense` if explicitly labeled in the report; otherwise omit them.
-8. Cite pages like (Page 4).
+3. On your FIRST turn, call the Python calculation tools (`calculate_profit_margins` with `period_label`, `revenue`, `previous_revenue`, `cost_of_revenue` or `gross_profit`, `operating_income`, `net_income`; `calculate_liquidity_ratios`; `calculate_leverage_ratios`; `calculate_return_ratios`; `analyze_cash_flow` with `operating_cash_flow`, `previous_operating_cash_flow`, `investing_cash_flow`, `financing_cash_flow`, `capex`) BEFORE writing the final report. Pass plain numbers only in JSON arguments (never arithmetic expressions).
+4. Read table column headers carefully (note whether the latest period is the LEFT column or the RIGHT column). Pass `revenue`, `previous_revenue`, `cost_of_revenue` (or `gross_profit`), `operating_income`, and `net_income` from consistent columns and state the exact header period in your output. If the table shows `Cost of revenues` / `Cost of sales` instead of `Gross profit`, pass `cost_of_revenue` and omit `gross_profit`.
+5. Debt rule: pass `commercial_paper`, `short_term_debt`, and `long_term_debt` from the SAME latest Balance Sheet column. Pass `0` for any debt row not listed (NEVER pass another year's debt, Total Liabilities, or Other current liabilities as debt).
+6. Cash flow rule: use the `"Net cash ... operating/investing/financing activities"` total lines (NOT individual sub-rows like stock repurchases or debt proceeds) and include `previous_operating_cash_flow` + `capex`.
+7. If any tool returns an `error`, read the corrected column values in the hint and retry that tool cleanly. Never invent or manually guess a ratio whose tool call failed.
+8. Only pass `ebitda` or `interest_expense` if explicitly labeled `"EBITDA"` or `"Interest expense"` in the report; otherwise omit them.
+9. Cite ONLY the exact `[BEGIN PAGE X]` page number where each figure actually appears as `(Page X)` (do not confuse neighboring pages like Operations vs Balance Sheet vs Cash Flows, and ignore printed page footers).
 
 Formatting rule:
+- Output ONLY the clean structured report—never include meta-commentary about tool errors or retries.
+- Copy Python's exact rounded numbers/percentages verbatim (never re-round `1.391` to `1.40` or `33.92%` to `34.0%`).
 - Be concise and numbers-first: use short `###` headings and 1-line bullets with direct figures, percentages, and `(Page X)`.
-- No long explanation paragraphs, filler commentary, or repeated sections.
-- Cover: Revenue & Profitability, Balance Sheet/Liquidity/Leverage, Cash Flow, and Key Risks."""
+- Cover: Revenue & Profitability, Balance Sheet/Liquidity/Leverage, Cash Flow, and Key Risks.
+- Key Risks MUST describe concrete business, regulatory, competition, or supply-chain risks from the Risk Factors / Forward-Looking Statements pages (never repeat financial ratios as risks)."""
 
 _BROAD_REPORT_KEYWORDS = (
     "complete",
@@ -48,33 +57,30 @@ _BROAD_REPORT_KEYWORDS = (
     "everything",
 )
 
-# Section queries used to automatically gather core financial pages for a full report.
-_CORE_SECTIONS = (
+# High-level semantic concepts for broad "complete report" requests.
+# Unlike exact keyword lists, `nomic-embed-text` matches these across any company/format.
+_FULL_REPORT_INTENTS: tuple[tuple[str, bool], ...] = (
     (
-        ("statements of operations", "statement of operations", "statements of income", "income statements"),
-        "statements of operations net sales revenue cost of sales gross margin operating income",
+        "Income statement: total net revenues or net sales, cost of sales, gross margin, operating expenses, operating income or income from operations, provision for income taxes, net income, diluted earnings per share",
+        True,
     ),
     (
-        ("balance sheets", "balance sheet"),
-        "consolidated balance sheets total current assets accounts receivable inventories",
+        "Balance sheet financial position: cash and cash equivalents, accounts receivable, total current assets, property and equipment, total assets, accounts payable, total current liabilities, long-term debt, total liabilities, retained earnings, total stockholders equity",
+        True,
     ),
     (
-        ("stockholders' equity", "stockholders’ equity", "shareholders' equity", "shareholders’ equity"),
-        "total liabilities total stockholders equity long-term debt short-term debt term debt",
+        "Statement of cash flows: net cash provided by or from operating activities, depreciation and amortization, additions to property and equipment, capital expenditures, investing activities, financing activities, cash dividends, share repurchases",
+        True,
     ),
     (
-        ("net cash from operations", "cash generated by operating activities", "cash used in financing activities"),
-        "net cash from operations cash generated by operating activities investing financing property equipment",
-    ),
-    (
-        ("item 1a", "risk factors", "forward-looking statements", "forward - looking statements"),
-        "risk factors legal proceedings adverse effect supply constraints",
+        "Risk factors, supply chain constraints, competition, legal proceedings, and forward-looking business risks",
+        False,
     ),
 )
 
 MAX_PRELOADED_PAGES = 4
-MAX_CHARS_TABLE_PAGE = 2600
-MAX_CHARS_PROSE_PAGE = 1400
+MAX_CHARS_TABLE_PAGE = 3400
+MAX_CHARS_PROSE_PAGE = 2200
 
 
 @dataclass(frozen=True)
@@ -101,26 +107,9 @@ def _is_broad_report_prompt(prompt: str) -> bool:
     return any(word in lowered for word in _BROAD_REPORT_KEYWORDS)
 
 
-def _score_page_for_terms(
-    page: PageRecord,
-    terms: list[str],
-    title_phrases: tuple[str, ...] = (),
-) -> int:
-    """Score how relevant a page is, favoring statement titles and numeric tables over TOC pages."""
-    text_lower = page.text_content.lower()
-    keyword_hits = sum(text_lower.count(term) for term in terms)
-    if keyword_hits == 0:
-        return 0
-
-    title_bonus = 300 if any(phrase in text_lower for phrase in title_phrases) else 0
-    number_tokens = len(re.findall(r"\b\d[\d,\.]*\b", page.text_content))
-    toc_penalty = 60 if "table of contents" in text_lower and number_tokens < 25 else 0
-    return title_bonus + (keyword_hits * 3) + min(number_tokens, 30) - toc_penalty
-
-
 def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
-    """Automatically pick the most useful pages in Python before calling the AI model."""
-    all_pages = get_document_pages(document_id)
+    """Pick the most relevant PDF pages using semantic vector search (with keyword fallback)."""
+    all_pages = [p for p in get_document_pages(document_id) if p.text_content.strip()]
     if not all_pages:
         return []
 
@@ -129,21 +118,41 @@ def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
 
     chosen_by_num: dict[int, PageRecord] = {}
 
-    if _is_broad_report_prompt(prompt):
-        for title_phrases, section_query in _CORE_SECTIONS:
-            terms = [t for t in re.findall(r"[a-z0-9]+", section_query) if len(t) > 2]
-            scored = [
-                (_score_page_for_terms(p, terms, title_phrases), p)
-                for p in all_pages
-            ]
-            scored = [(s, p) for s, p in scored if s > 0]
-            scored.sort(key=lambda item: (-item[0], item[1].page_number))
-            for _, candidate in scored[:1]:
-                if len(chosen_by_num) < MAX_PRELOADED_PAGES:
-                    chosen_by_num[candidate.page_number] = candidate
-    else:
-        for match in search_document_pages(document_id, prompt, limit=MAX_PRELOADED_PAGES):
-            chosen_by_num[match.page_number] = match
+    try:
+        if _is_broad_report_prompt(prompt):
+            for intent_query, prefers_table in _FULL_REPORT_INTENTS:
+                ranked = semantic_search_pages(
+                    document_id,
+                    intent_query,
+                    limit=len(all_pages),
+                    prefers_table=prefers_table,
+                )
+                for candidate in ranked:
+                    if candidate.page_number not in chosen_by_num:
+                        chosen_by_num[candidate.page_number] = candidate
+                        break
+                if len(chosen_by_num) >= MAX_PRELOADED_PAGES:
+                    break
+        else:
+            for match in semantic_search_pages(
+                document_id, prompt, limit=MAX_PRELOADED_PAGES
+            ):
+                chosen_by_num[match.page_number] = match
+    except EmbeddingUnavailableError:
+        # Fall back cleanly to keyword search if Ollama embeddings are unavailable.
+        if _is_broad_report_prompt(prompt):
+            for intent_query, _ in _FULL_REPORT_INTENTS:
+                for candidate in keyword_search_document_pages(
+                    document_id, intent_query, limit=len(all_pages)
+                ):
+                    if candidate.page_number not in chosen_by_num:
+                        chosen_by_num[candidate.page_number] = candidate
+                        break
+        else:
+            for match in search_document_pages(
+                document_id, prompt, limit=MAX_PRELOADED_PAGES
+            ):
+                chosen_by_num[match.page_number] = match
 
     for page in all_pages:
         if len(chosen_by_num) >= MAX_PRELOADED_PAGES:
@@ -154,14 +163,29 @@ def _select_relevant_pages(document_id: str, prompt: str) -> list[PageRecord]:
 
 
 def _compact_page_text(text: str) -> str:
-    """Keep Markdown financial tables intact while trimming long boilerplate prose."""
-    cleaned = text.strip()
+    """Clean Markdown table `<br>` artifacts while trimming long boilerplate prose."""
+    cleaned = re.sub(r"<br\s*/?>", " ", text.strip())
     has_table = "|" in cleaned
 
     if not has_table:
-        if len(cleaned) > MAX_CHARS_PROSE_PAGE:
-            return cleaned[:MAX_CHARS_PROSE_PAGE] + "\n...[truncated]..."
-        return cleaned
+        if len(cleaned) <= MAX_CHARS_PROSE_PAGE:
+            return cleaned
+        lowered = cleaned.lower()
+        risk_idx = -1
+        for marker in ("forward-looking statements", "risk factors"):
+            pos = lowered.find(marker)
+            if pos >= 700:
+                risk_idx = pos
+                break
+        if risk_idx != -1:
+            tail = cleaned[risk_idx : risk_idx + 1400]
+            return cleaned[:700] + "\n...[truncated]...\n" + tail
+        return cleaned[:800] + "\n...[truncated]...\n" + cleaned[-1300:]
+
+    cleaned = "\n".join(
+        re.sub(r"[ \t]{2,}", " ", line.strip()) if "|" in line else line
+        for line in cleaned.splitlines()
+    )
 
     if len(cleaned) <= MAX_CHARS_TABLE_PAGE:
         return cleaned
@@ -192,10 +216,16 @@ def _compact_page_text(text: str) -> str:
 
 def _format_preloaded_pages(pages: list[PageRecord]) -> str:
     """Format selected PDF pages into compact readable text blocks for the model prompt."""
-    sections = [
-        f"=== PAGE {page.page_number} ===\n{_compact_page_text(page.text_content)}"
-        for page in pages
-    ]
+    sections: list[str] = []
+    for page in pages:
+        compacted = _compact_page_text(page.text_content)
+        _, col_note = infer_latest_column_info(compacted)
+        hint_line = f"[{col_note}]\n" if col_note else ""
+        sections.append(
+            f"[BEGIN PAGE {page.page_number} — cite as (Page {page.page_number})]\n"
+            f"{hint_line}{compacted}\n"
+            f"[END PAGE {page.page_number}]"
+        )
     return "\n\n".join(sections)
 
 
@@ -214,7 +244,7 @@ def _call_ollama_chat(
         "keep_alive": "10m",
         "options": {
             "temperature": temperature,
-            "num_ctx": 5120,
+            "num_ctx": 8192,
             "num_predict": 700,
         },
     }
@@ -348,7 +378,7 @@ def process_report_and_prompt(
     final_text = ""
     called_calc_tool = False
     failed_tools: dict[str, str] = {}
-    retried_failed_tools = False
+    failed_tool_retries = 0
     calc_tool_names = {
         "calculate_yoy_growth",
         "calculate_profit_margins",
@@ -392,8 +422,8 @@ def process_report_and_prompt(
                     }
                 )
                 continue
-            if failed_tools and not retried_failed_tools and step < MAX_TOOL_STEPS:
-                retried_failed_tools = True
+            if failed_tools and failed_tool_retries < 2 and step < MAX_TOOL_STEPS:
+                failed_tool_retries += 1
                 err_summary = "; ".join(
                     f"{name}: {err}" for name, err in failed_tools.items()
                 )
